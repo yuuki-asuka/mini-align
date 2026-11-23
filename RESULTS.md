@@ -53,7 +53,7 @@ Amdahl 上限约 2.6x（串行部分含建索引约 150 ms）。验收脚本限�
 | 指标 | 要求 | 实际 |
 |---|---|---|
 | 编译告警 | `-Wall -Wextra` 零告警 | **0** |
-| git 提交数 | ≥10 次规范提交 | **19**（chore/feat/test/build/docs 前缀） |
+| git 提交数 | ≥10 次规范提交 | **20+**（chore/feat/test/build/docs 前缀） |
 | tag | 三个里程碑 | `v1.0-precise`(90.00%) → `v2.0-tolerant`(100%) → `final` |
 | 自动化测试 | `make test` | **10 项全绿** |
 | 换行与权限 | Linux 可直接运行 | 全 LF，脚本 `100755`（克隆后实测） |
