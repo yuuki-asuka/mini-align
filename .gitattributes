@@ -1,0 +1,5 @@
+# 统一用 LF 换行：Shell 脚本和 C 源码要在 Linux / Docker 里跑，
+# 一旦被转成 CRLF，Docker 里就会报 /bin/bash^M: bad interpreter
+* text=auto eol=lf
+*.exe binary
+*.png binary
