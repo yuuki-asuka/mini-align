@@ -1,6 +1,9 @@
 #!/bin/bash
-# test.sh —— 冒烟测试：数据 → 运行 → SAM 结构 → 准确率
-# 骨架阶段显示 TODO 属预期，随模块完成逐步转绿
+# test.sh —— 冒烟测试 + 规范测试
+#   1) 数据生成（同 seed 可复现）        2) 比对器运行
+#   3) SAM 结构合法性                    4) 准确率核对（F2>=90% / F3>=95%）
+#   5) SAM 规范细查（头部/FLAG/POS/MAPQ/CIGAR/NM）  6) stats.sh 输出（F5）
+#   7) 异常输入必须报错退出非 0           8) 同 seed 数据可复现
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
@@ -8,6 +11,8 @@ pass=0; fail=0; todo=0
 ok()  { echo "PASS $1"; pass=$((pass + 1)); }
 bad() { echo "FAIL $1"; fail=$((fail + 1)); }
 skip() { echo "TODO $1"; todo=$((todo + 1)); }
+
+TMPD=$(mktemp -d); trap 'rm -rf "$TMPD"' EXIT
 
 # 1) 测试数据（同 seed 可复现）
 if [ ! -f data/reads.fq ] || [ ! -f data/truth.tsv ]; then
@@ -20,15 +25,17 @@ else
 fi
 
 # 2) 运行比对器
+have_sam=0
 if ./mini-align data/ref.fa data/reads.fq out.sam 2> align.log; then
   ok "比对器运行"
+  have_sam=1
 else
-  skip "比对器运行（模块未实现？见 align.log 首行：$(grep -m1 '^\[TODO\]' align.log || echo 无输出)）"
+  bad "比对器运行（见 align.log 末行：$(tail -1 align.log 2>/dev/null)）"
 fi
 
 # 3) SAM 结构合法性：非 @ 行必须 >= 11 个 Tab 字段
 #    注意用 grep . >/dev/null 而非 grep -q：pipefail 下 grep -q 会因 SIGPIPE 误判
-if [ -s out.sam ] && grep -v "^@" out.sam | grep . > /dev/null; then
+if [ "$have_sam" = 1 ] && grep -v "^@" out.sam | grep . > /dev/null; then
   if awk -F"\t" '!/^@/ && NF < 11 { b++ } END { exit b ? 1 : 0 }' out.sam; then
     ok "SAM 结构（非头行 >= 11 个 Tab 字段）"
   else
@@ -39,10 +46,85 @@ else
 fi
 
 # 4) 准确率核对（F2 >= 90%，F3 >= 95%）
-if [ -s out.sam ] && grep -v "^@" out.sam | grep . > /dev/null; then
-  awk -f scripts/check_accuracy.awk data/truth.tsv out.sam
+if [ "$have_sam" = 1 ] && grep -v "^@" out.sam | grep . > /dev/null; then
+  acc=$(awk -f scripts/check_accuracy.awk data/truth.tsv out.sam | sed -n 's/^RESULT.*accuracy=//p')
+  sm=$(awk -f scripts/check_accuracy.awk data/truth.tsv out.sam | sed -n 's/^strand_minus *//p')
+  echo "     准确率 $acc%   反向链 $sm"
+  if [ "$(echo "$acc" | cut -d. -f1)" -ge 95 ]; then
+    ok "准确率 >= 95%（容错达标）"
+  else
+    bad "准确率 $acc% < 95%"
+  fi
+  if [ -n "$sm" ] && [ "$(echo "$sm" | cut -d. -f1)" -ge 90 ]; then
+    ok "反向链 >= 90%"
+  else
+    bad "反向链不足（$sm）"
+  fi
 else
   skip "准确率核对（无比对记录可查）"
+fi
+
+# 5) SAM 规范细查：头部三类行、FLAG/POS/MAPQ/CIGAR/NM 取值合法
+if [ "$have_sam" = 1 ] && [ -s out.sam ]; then
+  bad5=0
+  grep -q '^@HD' out.sam || { echo "     缺 @HD 头"; bad5=1; }
+  grep -q '^@SQ' out.sam || { echo "     缺 @SQ 头"; bad5=1; }
+  grep -q '^@PG' out.sam || { echo "     缺 @PG 头"; bad5=1; }
+  awk -F"\t" '
+    /^@/ { next }
+    {
+      if ($2 != 0 && $2 != 4 && $2 != 16) { printf "     FLAG 非法: %s\n", $2; e=1 }
+      if ($2 != 4) {
+        if ($4 + 0 < 1) { printf "     POS 非正: %s\n", $4; e=1 }
+        if ($5 != 60 && $5 != 20) { printf "     MAPQ 非 60/20: %s\n", $5; e=1 }
+        if ($6 !~ /^[0-9]+M$/) { printf "     CIGAR 非法: %s\n", $6; e=1 }
+        if ($12 !~ /^NM:i:[0-9]+$/) { printf "     NM 标签缺失/非法: %s\n", $12; e=1 }
+        if (length($10) != length($11)) { printf "     SEQ/QUAL 不等长: %s\n", $1; e=1 }
+      }
+    }
+    END { exit e ? 1 : 0 }' out.sam || bad5=1
+  if [ "$bad5" = 0 ]; then
+    ok "SAM 规范（头部/FLAG/POS/MAPQ/CIGAR/NM/SEQ-QUAL）"
+  else
+    bad "SAM 规范细查未通过"
+  fi
+else
+  skip "SAM 规范细查（无反比记录）"
+fi
+
+# 6) stats.sh（F5）
+if [ "$have_sam" = 1 ] && [ -s out.sam ]; then
+  st=$(bash scripts/stats.sh out.sam 2>&1)
+  if [ $? -eq 0 ] && echo "$st" | grep -q "total_reads" \
+     && echo "$st" | grep -q "aligned" && echo "$st" | grep -q "rate"; then
+    ok "stats.sh 输出 total_reads/aligned/rate"
+  else
+    bad "stats.sh 输出不完整"
+  fi
+else
+  skip "stats.sh（无 SAM 可统计）"
+fi
+
+# 7) 异常输入：空 FASTA / 质量与序列不等长 都应报错退出（非 0）
+: > "$TMPD/empty.fa"
+if ./mini-align "$TMPD/empty.fa" data/reads.fq "$TMPD/x.sam" > /dev/null 2>&1; then
+  bad "空 FASTA 应报错但退出码为 0"
+else
+  ok "空 FASTA 正确报错"
+fi
+printf '@r1\nACGTACGT\n+\nIII\n' > "$TMPD/bad.fq"
+if ./mini-align data/ref.fa "$TMPD/bad.fq" "$TMPD/y.sam" > /dev/null 2>&1; then
+  bad "质量串不等长应报错但退出码为 0"
+else
+  ok "质量串不等长正确报错"
+fi
+
+# 8) 同 seed 数据可复现
+bash scripts/gen_data.sh "$TMPD/d1" 42 > /dev/null 2>&1
+if cmp -s data/reads.fq "$TMPD/d1/reads.fq" && cmp -s data/truth.tsv "$TMPD/d1/truth.tsv"; then
+  ok "同 seed 数据可复现"
+else
+  bad "同 seed 数据不一致（数据生成不可复现）"
 fi
 
 echo
