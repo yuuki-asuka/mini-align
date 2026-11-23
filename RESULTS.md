@@ -78,7 +78,18 @@ bash scripts/bench.sh 4000             # 线程加速比 + 输出一致性
 bash assets/verify_project.sh <工程目录> --seed 2024
 ```
 
-## 六、已知边界（如实说明）
+## 六、独立审计（教师脚本看不到的部分）
+
+`check_accuracy.awk` 只比较 `RNAME` 与 `POS`，不检查 SEQ 方向、QUAL、NM、CIGAR。
+另写了一份 Python 版审计器（独立于 C 实现的第二套实现）补上这些检查：
+FLAG 合法性与 MAPQ 取值、CIGAR 段长之和等于 SEQ 长度、**FLAG=16 时 SEQ 必须是反向互补且
+QUAL 倒序**、**`NM:i:` 必须等于与参考逐位比较的真实错配数**、POS 不越界、未比对字段一致性、
+头部 `@SQ` 的 `LN` 正确。
+
+六组数据全部 **0 违规**：200 条默认集、4000 条（2×100kb）、500bp×300、6000bp×60（覆盖堆缓冲分支）、
+错误率 8%、以及 8 线程输出。详见 lab-report.md 第 4.10 节。
+
+## 七、已知边界（如实说明）
 
 1. **`N_CONTIG >= 3` 时准确率会掉到 1/N**，原因是课程 `gen_data.sh` 切 contig 时前 N−1 条都用 `head -c`
    从文件头取，导致 chr1 = chr2 = … 序列完全相同，truth 只认其中一个名字，真值不可达。
