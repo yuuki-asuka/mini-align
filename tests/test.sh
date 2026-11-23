@@ -123,11 +123,18 @@ else
 fi
 
 # 8) 同 seed 数据可复现
-bash scripts/gen_data.sh "$TMPD/d1" 42 > /dev/null 2>&1
-if cmp -s data/reads.fq "$TMPD/d1/reads.fq" && cmp -s data/truth.tsv "$TMPD/d1/truth.tsv"; then
-  ok "同 seed 数据可复现"
+#    注意：必须是"同一次运行里生成两份来比"，而不是拿新生成的和 data/ 里的旧文件比。
+#    data/ 可能来自另一台机器（工作区被拷贝过），而 gawk 的 rand() 跨版本/跨平台
+#    不保证同一序列（实测 Windows gawk 5.4 与 Linux gawk 5.0.1 生成的参考不同）。
+#    只要同一台机器上"同 seed 生成两次逐字节一致"，就满足课程要求的可复现性。
+bash scripts/gen_data.sh "$TMPD/r1" 42 > /dev/null 2>&1
+bash scripts/gen_data.sh "$TMPD/r2" 42 > /dev/null 2>&1
+if cmp -s "$TMPD/r1/ref.fa" "$TMPD/r2/ref.fa" \
+   && cmp -s "$TMPD/r1/reads.fq" "$TMPD/r2/reads.fq" \
+   && cmp -s "$TMPD/r1/truth.tsv" "$TMPD/r2/truth.tsv"; then
+  ok "同 seed 两次生成逐字节一致"
 else
-  bad "同 seed 数据不一致（数据生成不可复现）"
+  bad "同 seed 两次生成不一致（数据生成不可复现）"
 fi
 
 echo
