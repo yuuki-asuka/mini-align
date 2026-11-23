@@ -2,6 +2,24 @@
 
 格式参考 Keep a Changelog；版本与 git tag 一一对应。
 
+## v2.1.0 - 多线程并行（加分项，tag: final）
+### Added
+- **pthread 按 read 分块并行**：`MINIALIGN_THREADS=N`（默认 1，行为与单线程一致）；
+  线程按字节分块、边界对齐到记录行首，各自完成"解析 → 比对 → 格式化 SAM"
+- `sam_format()`：把"一条记录 → 文本"抽出来的内部接口（`include/sam_fmt.h`），
+  线程写各自缓冲、主线程按序落盘，因此多线程输出与单线程**逐字节一致**
+- `scripts/bench.sh` 与 `make bench`：1/2/4/8 线程耗时对比 + 输出一致性 `cmp` 校验
+
+### Fixed
+- `index_query` 的命中缓冲改为 `__thread` 线程局部（原来挂在 `KmerIndex` 上，
+  多线程同时查询会互相覆盖结果，属真数据竞争）
+- contig 长度改为线程局部缓存：原来每条 read 都重复 `strlen` 200kb contig，
+  1000 条 read 白扫 200MB 内存（1000 条 read 耗时 243ms → 192ms）
+
+### Changed
+- 4000 条 read（2 x 100kb 参考）：8 线程 1.70x、4 线程 1.25x；Amdahl 上限约 2.6x
+  （串行部分含建索引约 150ms）
+
 ## v2.0-tolerant - 容错版（tag: v2.0-tolerant）
 ### Added
 - **F4 反向互补比对**：正向两轮无命中时，对 revcomp(read) 重跑；命中则 `FLAG=16`，
