@@ -2,6 +2,15 @@
 
 格式参考 Keep a Changelog；版本与 git tag 一一对应。
 
+## v2.1.1 - 构建健壮性
+### Fixed
+- Makefile 里的 `CC ?= gcc` **实际不生效**：make 自带内置变量 `CC = cc`，`?=` 认为它
+  已经定义，于是裸 `make` 调用的是 `cc` 而不是 `gcc`。开发机上 `cc` 恰好存在，问题没暴露；
+  但精简镜像（只装 gcc 的 ubuntu）里可能没有 `/usr/bin/cc`，而**验收脚本与 Dockerfile
+  用的都是裸 `make`**，构建会直接失败。
+  改成 `ifeq ($(origin CC),default)` 才回退到 gcc，命令行 `make CC=clang` 与环境变量仍优先。
+- 新增 `make info`：打印当前编译器、来源、CFLAGS 与版本，便于排查环境问题。
+
 ## v2.1.0 - 多线程并行（加分项，tag: final）
 ### Added
 - **pthread 按 read 分块并行**：`MINIALIGN_THREADS=N`（默认 1，行为与单线程一致）；

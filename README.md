@@ -27,6 +27,8 @@ make clean      # 清理 build/ 与可执行文件
 ```
 
 依赖：`gcc`、`make`、`bash`、`awk`（gawk/mawk 均可）。无第三方库。
+`make` 默认用 `gcc`，也接受 `make CC=clang` 或环境变量 `CC`；
+`make info` 可查看当前选用的编译器与来源（排查环境问题用）。
 
 Docker 一键复现（镜像内含编译与测试全流程）：
 
