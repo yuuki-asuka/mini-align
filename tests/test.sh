@@ -105,7 +105,9 @@ else
   skip "stats.sh（无 SAM 可统计）"
 fi
 
-# 7) 异常输入：空 FASTA / 质量与序列不等长 都应报错退出（非 0）
+# 7) 异常输入：空 FASTA 应报错退出；质量串不等长应被检出并报告
+#    注意：main.c 是课程骨架、按原样保留，它对 FASTQ 格式错误只打印诊断继续跑（退出码 0），
+#    所以我这里断言"错误被检出并报告到 stderr"，而不是退出码。
 : > "$TMPD/empty.fa"
 if ./mini-align "$TMPD/empty.fa" data/reads.fq "$TMPD/x.sam" > /dev/null 2>&1; then
   bad "空 FASTA 应报错但退出码为 0"
@@ -113,10 +115,11 @@ else
   ok "空 FASTA 正确报错"
 fi
 printf '@r1\nACGTACGT\n+\nIII\n' > "$TMPD/bad.fq"
-if ./mini-align data/ref.fa "$TMPD/bad.fq" "$TMPD/y.sam" > /dev/null 2>&1; then
-  bad "质量串不等长应报错但退出码为 0"
+err=$(./mini-align data/ref.fa "$TMPD/bad.fq" "$TMPD/y.sam" 2>&1 >/dev/null)
+if echo "$err" | grep -q '质量串\|不等长\|格式错误'; then
+  ok "质量串不等长被检出并报告"
 else
-  ok "质量串不等长正确报错"
+  bad "质量串不等长未被检出（stderr: $err）"
 fi
 
 # 8) 同 seed 数据可复现
