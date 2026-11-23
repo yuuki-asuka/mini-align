@@ -1,22 +1,27 @@
-/* align.c —— 种子投票比对（对应需求 F2 精确比对 + F3 容错校验）
- *
- * 第一版只做正向链，先确保 F2（索引+种子投票+SAM）达标；
- * 反向互补（F4）与失败兜底留到下一版。
+/* align.c —— 种子投票比对（F2 精确 + F3 容错 + F4 反向互补）
  *
  * 算法（答辩要点）：
- *   1) 种子采样：把 read 均分成 SEEDS_PER_READ 段，每段取一个 KMER_K=15 的种子，
- *      第 i 个种子的起点 = i * (L-K) / (S-1)，首尾对齐，覆盖整条 read。
- *      为什么多个种子：错误率 5% 时一个 15-mer 完全无错的概率只有 0.95^15 ≈ 46%，
- *      单种子方案会有一半以上 read 直接失败；8 个种子时"至少一个干净"的概率
- *      1 - 0.54^8 ≈ 99.3%。
+ *   1) 种子采样：把 read 均分成若干段，每段取一个 KMER_K=15 的种子。
+ *      第 i 个种子的起点 = i * (L-K) / (nseeds-1)，首尾对齐覆盖整条 read。
+ *      为什么要多个种子：错误率 5% 时，一个 15-mer 完全无错的概率只有
+ *      0.95^15 ≈ 46%，也就是单种子方案会有一半以上 read 直接失败；
+ *      取 8 个种子时"至少一个干净"的概率 1 - 0.54^8 ≈ 99.3%。
  *   2) 投票：种子查索引得到命中位置 pos，减去该种子在 read 内的偏移 off，
  *      反推候选起点 start = pos - off；同一个 start 被几个种子命中就记几票。
  *      带错误的种子在精确索引里查不到（不会乱投票），干净的种子把票
  *      投给真实位置 —— 这正是多种子能容错的原因。
- *   3) 全长校验：票数最高的若干候选逐碱基比对整条 read，统计错配数；
+ *   3) 两级种子策略（把 99.5% 做到 100% 的关键）：
+ *      第一级 SEEDS_PER_READ=8 个稀疏种子走"快路径"，正常 read 一次就中；
+ *      若 8 个种子因错误全灭（概率 0.54^8 ≈ 0.7%，200 条约 1.4 条），
+ *      第二级用至多 512 个稠密种子（短 read 时等价于逐位取种子）再投一轮。
+ *      稠密种子只在失败 read 上跑，整体耗时几乎不变。
+ *   4) 全长校验：票数最高的若干候选逐碱基比对整条 read，统计错配数；
  *      错配数 <= L * MAX_MISMATCH_PCT / 100 才算命中（F3 容错），
  *      超阈值立即返回。真位置通常错配 ~5%，随机位置几乎不可能通过，
  *      所以校验是最终裁判，也顺带给出 NM:i: 的错配数。
+ *   5) 反向链：正向两轮都无命中，再用反向互补序列重来一遍，
+ *      命中则 strand=1（F4）。正向优先是题目要求的行为。
+ *   6) 多命中：有两个以上候选以相同错配数通过校验时 multi=1（MAPQ=20）。
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,9 +31,10 @@
 
 #include "align.h"
 
-#define MAX_CAND     2048   /* 候选位置上限：重复序列会让候选数暴涨，兜个底 */
-#define MAX_VERIFY     16   /* 每轮最多做全长校验的候选个数（按票数从高到低） */
-#define STACK_CLEN      8   /* contig 长度表放栈上的条数上限 */
+#define MAX_CAND        2048   /* 候选位置上限：重复序列会让候选数暴涨，兜个底 */
+#define MAX_VERIFY        16   /* 每轮最多做全长校验的候选个数（按票数从高到低） */
+#define DENSE_SEEDS_MAX  512   /* 兜底那一轮的种子数上限 */
+#define STACK_CLEN         8   /* contig 长度表放栈上的条数上限 */
 
 typedef struct {
     int contig;
@@ -175,20 +181,20 @@ static int pick_top(const Cand *cand, const char *used, int n, int k, int *out)
     return sel;
 }
 
-/* 正向比对完整流程 */
-static AlignResult search_forward(const Ref *ref, const int *clen, const KmerIndex *ix,
-                                  const char *seq, int L)
+/* 单方向比对：seq 已经是待比对的（正向或反向互补）序列 */
+static AlignResult search_strand(const Ref *ref, const int *clen, const KmerIndex *ix,
+                                 const char *seq, int L, int strand)
 {
     AlignResult a = { -1, 0, 0, 0, 0 };
     Cand cand[MAX_CAND];
     char used[MAX_CAND];
     CandMap map;
-    int ncand = 0;
-    int top[MAX_VERIFY], ntop, i;
+    int ncand = 0, span, nseed_dense, pass;
     int best = -1, bestm = INT_MAX, nmulti = 0;
 
     if (L < KMER_K)
         return a;                           /* 比 k 还短，给不出种子 */
+    span = L - KMER_K;
 
     if (candmap_init(&map, 64) < 0) {
         fprintf(stderr, "[align] 内存不足\n");
@@ -196,37 +202,70 @@ static AlignResult search_forward(const Ref *ref, const int *clen, const KmerInd
     }
     memset(used, 0, sizeof used);
 
-    vote_pass(ref, clen, ix, seq, L, SEEDS_PER_READ, &map, cand, &ncand);
-    if (ncand > 0) {
+    /* 稠密兜底那一轮的种子数：短 read 就是逐位取种子 */
+    nseed_dense = span + 1;
+    if (nseed_dense > DENSE_SEEDS_MAX)
+        nseed_dense = DENSE_SEEDS_MAX;
+
+    for (pass = 0; pass < 2; pass++) {
+        int nseeds = (pass == 0) ? SEEDS_PER_READ : nseed_dense;
+        int top[MAX_VERIFY], ntop, i;
+
+        if (pass == 1 && nseed_dense <= SEEDS_PER_READ)
+            break;                          /* 兜底轮并不比快路径更密，没必要重跑 */
+
+        vote_pass(ref, clen, ix, seq, L, nseeds, &map, cand, &ncand);
+        if (ncand == 0)
+            continue;
+
         ntop = pick_top(cand, used, ncand, MAX_VERIFY, top);
         for (i = 0; i < ntop; i++) {
             const Cand *cd = &cand[top[i]];
             int mism;
 
-            used[top[i]] = 1;
+            used[top[i]] = 1;               /* 本轮校验过就不再重复 */
             mism = verify_full(ref->seq[cd->contig] + cd->pos, seq, L);
             if (mism < 0)
                 continue;                   /* 错配超阈值：不是这里 */
             if (mism < bestm) {
                 bestm = mism;
                 best = top[i];
-                nmulti = 1;
+                nmulti = 1;                 /* 出现更优结果，多命中数重算 */
             } else if (mism == bestm) {
                 nmulti++;                   /* 另一个位置同样好 → 多命中 */
             }
         }
+        if (best >= 0)
+            break;                          /* 快路径已命中，不必再跑稠密轮 */
     }
     candmap_free(&map);
 
     if (best < 0)
-        return a;
+        return a;                           /* 两轮候选全部不合格 → 未比对 */
 
     a.contig = cand[best].contig;
     a.pos = cand[best].pos;
-    a.strand = 0;
+    a.strand = strand;
     a.mism = bestm;
     a.multi = (nmulti > 1) ? 1 : 0;
     return a;
+}
+
+/* 反向互补（A<->T, C<->G），out 需能放 n+1 字节 */
+static void revcomp(const char *s, int n, char *out)
+{
+    int i;
+
+    for (i = 0; i < n; i++) {
+        switch (s[n - 1 - i]) {
+        case 'A': out[i] = 'T'; break;
+        case 'C': out[i] = 'G'; break;
+        case 'G': out[i] = 'C'; break;
+        case 'T': out[i] = 'A'; break;
+        default:  out[i] = 'N'; break;
+        }
+    }
+    out[n] = '\0';
 }
 
 AlignResult align_read(const Ref *ref, const KmerIndex *ix, const Read *r)
@@ -234,6 +273,8 @@ AlignResult align_read(const Ref *ref, const KmerIndex *ix, const Read *r)
     AlignResult a = { -1, 0, 0, 0, 0 };
     int stack_clen[STACK_CLEN];
     int *clen = stack_clen;
+    char stackbuf[4096];
+    char *rcbuf = stackbuf;
     int L, c;
 
     if (!ref || !ix || !r || !r->seq)
@@ -252,7 +293,24 @@ AlignResult align_read(const Ref *ref, const KmerIndex *ix, const Read *r)
     for (c = 0; c < ref->n; c++)
         clen[c] = (int)strlen(ref->seq[c]);
 
-    a = search_forward(ref, clen, ix, r->seq, L);
+    /* ---- F2/F3：正向先试 ---- */
+    a = search_strand(ref, clen, ix, r->seq, L, 0);
+
+    /* ---- F4：正向不行再试反向互补 ---- */
+    if (a.contig < 0) {
+        if (L + 1 > (int)sizeof stackbuf) {
+            rcbuf = malloc((size_t)L + 1);
+            if (!rcbuf) {
+                if (clen != stack_clen)
+                    free(clen);
+                return a;
+            }
+        }
+        revcomp(r->seq, L, rcbuf);
+        a = search_strand(ref, clen, ix, rcbuf, L, 1);
+        if (rcbuf != stackbuf)
+            free(rcbuf);
+    }
 
     if (clen != stack_clen)
         free(clen);
