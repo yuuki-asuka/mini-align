@@ -16,6 +16,8 @@
  * 关于 index_query 的返回值：align.h 没有提供 index_query_free，
  *   因此命中列表由索引自己持有并复用（每次查询覆盖上一次的结果），
  *   调用方必须在下次查询前用完 —— align.c 的投票循环正是这样用的。
+ *   这个缓冲必须是"每线程一份"，否则多线程并行比对时两个线程会互相覆盖
+ *   对方的结果；所以用 __thread 线程局部存储，各线程查各自的，互不干扰。
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,8 +41,12 @@ struct KmerIndex {
     HitNode  *node;     /* 全部命中节点的连续存储 */
     size_t    nnode;
     size_t    nodecap;
-    HitList   cache;    /* index_query 的返回缓冲，复用避免每条 read 都 malloc */
 };
+
+/* ---- 查询结果缓冲：线程局部，多线程下各用各的 ---- */
+static __thread Hit    *tls_hits;    /* 缓冲本体 */
+static __thread size_t  tls_cap;     /* 缓冲容量（按命中数增长） */
+static __thread HitList tls_list;    /* 对外返回的结构，v 指向 tls_hits */
 
 /* 把一个 15bp 的 k-mer 编码成 30bit 整数；遇到非 ACGT 返回 -1 */
 static int encode_kmer(const char *s, uint32_t *out)
@@ -195,7 +201,6 @@ KmerIndex *index_build(const Ref *ref)
 
 HitList *index_query(const KmerIndex *ix, const char *kmer)
 {
-    KmerIndex *mutable_ix;
     uint32_t k, i;
     int32_t p;
     int n;
@@ -214,28 +219,28 @@ HitList *index_query(const KmerIndex *ix, const char *kmer)
         i = (i + 1) & (uint32_t)ix->mask;
     }
 
-    /* 命中列表写进索引自带的缓存（接口未提供 free，归属为索引） */
-    mutable_ix = (KmerIndex *)ix;
-
-    /* 先数一遍，一次扩够，避免边填边扩容 */
+    /* 命中列表写进本线程的缓冲（接口未提供 free，归属为缓存而非索引） */
     n = 0;
     for (p = ix->head[i]; p >= 0; p = ix->node[p].next)
-        n++;
-    if ((size_t)n > (size_t)mutable_ix->cache.cap) {
-        Hit *v = realloc(mutable_ix->cache.v, (size_t)n * sizeof *v);
+        n++;                                /* 先数一遍，一次扩够 */
+
+    if ((size_t)n > tls_cap) {
+        Hit *v = realloc(tls_hits, (size_t)n * sizeof *v);
         if (!v)
             return NULL;
-        mutable_ix->cache.v = v;
-        mutable_ix->cache.cap = n;
+        tls_hits = v;
+        tls_cap = (size_t)n;
     }
 
-    mutable_ix->cache.n = 0;
+    tls_list.n = 0;
+    tls_list.cap = (int)tls_cap;
+    tls_list.v = tls_hits;
     for (p = ix->head[i]; p >= 0; p = ix->node[p].next) {
-        mutable_ix->cache.v[mutable_ix->cache.n].contig = ix->node[p].contig;
-        mutable_ix->cache.v[mutable_ix->cache.n].pos = (int)ix->node[p].pos;
-        mutable_ix->cache.n++;
+        tls_list.v[tls_list.n].contig = ix->node[p].contig;
+        tls_list.v[tls_list.n].pos = (int)ix->node[p].pos;
+        tls_list.n++;
     }
-    return &mutable_ix->cache;
+    return &tls_list;
 }
 
 void index_free(KmerIndex *ix)
@@ -245,6 +250,5 @@ void index_free(KmerIndex *ix)
     free(ix->key);
     free(ix->head);
     free(ix->node);
-    free(ix->cache.v);
     free(ix);
 }

@@ -34,7 +34,6 @@
 #define MAX_CAND        2048   /* 候选位置上限：重复序列会让候选数暴涨，兜个底 */
 #define MAX_VERIFY        16   /* 每轮最多做全长校验的候选个数（按票数从高到低） */
 #define DENSE_SEEDS_MAX  512   /* 兜底那一轮的种子数上限 */
-#define STACK_CLEN         8   /* contig 长度表放栈上的条数上限 */
 
 typedef struct {
     int contig;
@@ -268,14 +267,42 @@ static void revcomp(const char *s, int n, char *out)
     out[n] = '\0';
 }
 
+/* ---- contig 长度缓存（每线程一份） ----
+ * 每条 read 都要用 contig 长度做越界检查。如果每次都 strlen，
+ * 1000 条 read 就要重复扫 200MB 内存，既慢又吃共享带宽（多线程时更要命）。
+ * 这里按 Ref 指针缓存一次，命中就直接用；缓存是 __thread 的，
+ * 多线程各存一份，互不影响。前提：同一个 Ref 在整个运行期有效且不被修改
+ * （main 里正是如此：载入后就只读）。 */
+static __thread const Ref *cached_ref;
+static __thread int       *cached_len;
+static __thread int        cached_n;
+
+static const int *ref_lengths(const Ref *ref)
+{
+    int i;
+
+    if (cached_ref == ref && cached_len && cached_n == ref->n)
+        return cached_len;
+    if (!cached_len || cached_n < ref->n) {
+        int *p = realloc(cached_len, (size_t)ref->n * sizeof *p);
+        if (!p)
+            return NULL;
+        cached_len = p;
+    }
+    for (i = 0; i < ref->n; i++)
+        cached_len[i] = (int)strlen(ref->seq[i]);
+    cached_ref = ref;
+    cached_n = ref->n;
+    return cached_len;
+}
+
 AlignResult align_read(const Ref *ref, const KmerIndex *ix, const Read *r)
 {
     AlignResult a = { -1, 0, 0, 0, 0 };
-    int stack_clen[STACK_CLEN];
-    int *clen = stack_clen;
+    const int *clen;
     char stackbuf[4096];
     char *rcbuf = stackbuf;
-    int L, c;
+    int L;
 
     if (!ref || !ix || !r || !r->seq)
         return a;
@@ -284,14 +311,9 @@ AlignResult align_read(const Ref *ref, const KmerIndex *ix, const Read *r)
 
     L = (int)strlen(r->seq);
 
-    /* contig 长度表：候选越界检查要用。放栈上，避免全局状态影响多线程复用 */
-    if (ref->n > STACK_CLEN) {
-        clen = malloc((size_t)ref->n * sizeof *clen);
-        if (!clen)
-            return a;
-    }
-    for (c = 0; c < ref->n; c++)
-        clen[c] = (int)strlen(ref->seq[c]);
+    clen = ref_lengths(ref);
+    if (!clen)
+        return a;
 
     /* ---- F2/F3：正向先试 ---- */
     a = search_strand(ref, clen, ix, r->seq, L, 0);
@@ -300,11 +322,8 @@ AlignResult align_read(const Ref *ref, const KmerIndex *ix, const Read *r)
     if (a.contig < 0) {
         if (L + 1 > (int)sizeof stackbuf) {
             rcbuf = malloc((size_t)L + 1);
-            if (!rcbuf) {
-                if (clen != stack_clen)
-                    free(clen);
+            if (!rcbuf)
                 return a;
-            }
         }
         revcomp(r->seq, L, rcbuf);
         a = search_strand(ref, clen, ix, rcbuf, L, 1);
@@ -312,7 +331,5 @@ AlignResult align_read(const Ref *ref, const KmerIndex *ix, const Read *r)
             free(rcbuf);
     }
 
-    if (clen != stack_clen)
-        free(clen);
     return a;
 }
