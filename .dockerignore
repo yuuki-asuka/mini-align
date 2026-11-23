@@ -1,0 +1,5 @@
+build/
+.git
+data/
+out.sam
+align.log

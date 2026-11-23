@@ -1,0 +1,6 @@
+build/
+mini-align
+out.sam
+align.log
+data/*
+!data/.gitkeep
