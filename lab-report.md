@@ -326,6 +326,24 @@ read 数增加近似线性（每条 read 固定 8 次查询 + 少量全长校验
 而 10% 错误率的期望错配数恰好是 200，约一半 read 会越过阈值 —— 实测 52%，与理论吻合。
 题目数据是 5%（期望 100 处，留了 2 倍余量），8% 时仍是 100%。
 
+### 4.8 Docker 的等价验证（本机没有 Docker）
+
+开发机是 Windows、没装 Docker 也没启用 WSL，`docker build` / `docker run` 无法实跑。
+为了不把"Dockerfile 写完就完事"的风险留到验收现场，做了一次等价验证：
+**只把 Dockerfile 里 COPY 的那几项**（`Makefile .gitattributes README.md include src scripts tests`）
+拷到一个空目录，模拟镜像里的 `/app`，然后照 Dockerfile 的步骤跑 `make` 与 `make test`：
+
+```
+$ make            → OK，0 告警
+$ make test       → PASS=10 FAIL=0
+$ ls data         → ref.fa reads.fq truth.tsv（镜像里没有 data/，test.sh 自己生成）
+```
+
+这一步能抓出镜像相关的三类常见事故：COPY 清单漏文件（例如 `include/` 下新增的
+`io_util.h` / `sam_fmt.h` / `parallel.h` 没带进镜像）、镜像里缺少 awk 导致脚本失败、
+以及 `make test` 依赖仓库里预先存在的 `data/`。三者都已排除。
+镜像层本身的 `docker build` 仍建议在装有 Docker 的机器上跑一次确认。
+
 ## 五、问题与总结
 
 ### 5.1 遇到的问题与解决

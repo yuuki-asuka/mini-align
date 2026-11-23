@@ -35,6 +35,10 @@ docker build -t mini-align .
 docker run --rm mini-align        # 容器内执行 make test
 ```
 
+> 说明：开发机未安装 Docker，`docker build` 未实跑；但已用"只拷 Dockerfile 里 COPY 的文件"
+> 的方式模拟镜像内 `/app` 并跑通 `make` 与 `make test`（10/10 通过），
+> COPY 清单、awk 依赖、`data/` 自生成都已验证。见 lab-report.md 第 4.8 节。
+
 ## 用法
 
 ```bash
@@ -154,7 +158,7 @@ Windows 11 / gcc 16.2 / `-O2`，单线程，单次运行包含"载入参考 + �
 
 | 成员 | 学号 | 负责部分 |
 |---|---|---|
-| XXX（待填） | 2023XXXXXX（待填） | 索引与比对算法（src/index.c、src/align.c）、性能压测 |
+| XXX（待填） | 2023XXXXXX（待填） | 索引与比对算法（src/index.c、src/align.c）、性能压测与答辩 |
 | —（待填） | — | 数据解析与 SAM 输出（src/fasta.c、src/fastq.c、src/sam.c） |
 | —（待填） | — | 工程化与文档（Makefile、Docker、scripts/stats.sh、README/报告） |
 
